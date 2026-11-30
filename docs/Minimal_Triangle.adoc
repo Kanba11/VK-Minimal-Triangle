@@ -1,0 +1,1000 @@
+= Vulkan Triangle
+
+This chapter builds a complete program that opens a window and draws a colored
+triangle using Vulkan, SDL3 and volk. Everything lives in a single `main()`
+function of roughly 300 lines. The Vulkan objects are created one after another
+in the order in which they depend on each other, so the code can be read from
+top to bottom.
+
+== Overview
+
+The program performs these steps:
+
+* Create a window with SDL
+* Create a Vulkan instance and a window surface
+* Pick a GPU and create a logical device with a single queue
+* Create a swap chain, and a framebuffer for every swap chain image
+* Create a render pass
+* Load the shader and create the graphics pipeline
+* Create a command buffer and the synchronization objects
+* Draw and present one frame at a time until the window is closed
+
+=== Headers
+
+[source,c++]
+----
+#define VOLK_IMPLEMENTATION
+#include "volk.h"
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <vector>
+----
+
+To use volk, you have to include `volk.h` instead of `vulkan/vulkan.h`. The
+`VOLK_IMPLEMENTATION` macro must be defined in exactly one source file before
+including it, which compiles volk's implementation into that file. If other
+files in your application include `vulkan/vulkan.h` without `volk.h`, this can
+result in symbol conflicts. It is also important not to link the Vulkan loader
+library (`vulkan-1`) into the application, because volk loads it at runtime and
+linking it as well leads to symbol name conflicts.
+
+=== Conventions used in the code
+
+Most Vulkan functions take their parameters in a struct. The code fills these
+structs with C++20 *designated initializers*. Every member that is not
+mentioned is zero-initialized, and for most members zero is exactly the
+default we want: a null pointer, `0`, `VK_FALSE` or the first value of an
+enumeration. That keeps the code short, but it also means you should know which
+defaults you are relying on, so we point them out as we go. Two rules to
+remember: `sType` always has to be set explicitly, and designated initializers
+must follow the declaration order of the struct members.
+
+Nearly all Vulkan functions return a `VkResult` that is either `VK_SUCCESS` or
+an error code. To keep the checks short we use a small macro that prints the
+failing call and leaves `main()`:
+
+[source,c++]
+----
+#define VK_CHECK(x)                                              \
+    do {                                                         \
+        if ((x) != VK_SUCCESS) {                                 \
+            SDL_Log("Vulkan error (line %d): %s", __LINE__, #x); \
+            return 1;                                            \
+        }                                                        \
+    } while (0)
+----
+
+The shader is loaded from a file whose path is given by the `SHADER_FILE_PATH`
+macro. It is expected to be defined by the build system and to point to the
+compiled SPIR-V file.
+
+== Creating the window
+
+Vulkan works perfectly fine without a window if you only want to render
+off-screen, so the window is created with SDL. The very first call
+initializes the SDL library, and the `SDL_WINDOW_VULKAN` flag prepares the
+window for use with Vulkan:
+
+[source,c++]
+----
+SDL_Init(SDL_INIT_VIDEO);
+SDL_Window *window = SDL_CreateWindow("Vulkan", 800, 600, SDL_WINDOW_VULKAN);
+----
+
+The size is given in window coordinates. On high DPI displays this is not the
+same as the size in pixels, a difference that matters when we create the swap
+chain.
+
+== Creating an instance
+
+The *instance* is the connection between your application and the Vulkan
+library. First initialize volk, which loads the Vulkan loader and the few global
+functions we need to create an instance:
+
+[source,c++]
+----
+VK_CHECK(volkInitialize());
+----
+
+Creating the instance requires filling in a `VkInstanceCreateInfo` struct.
+Vulkan is a platform agnostic API, so it needs extensions to interface with the
+window system. SDL knows which instance extensions it needs for that, so we ask
+it and hand the list straight to the create info:
+
+[source,c++]
+----
+uint32_t    extCount = 0;
+const char *const *exts = SDL_Vulkan_GetInstanceExtensions(&extCount);
+VkInstanceCreateInfo instanceInfo{
+    .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    .enabledExtensionCount   = extCount,
+    .ppEnabledExtensionNames = exts};
+VkInstance instance;
+VK_CHECK(vkCreateInstance(&instanceInfo, nullptr, &instance));
+volkLoadInstance(instance);
+----
+
+The create info may also point to a `VkApplicationInfo` with the name of the
+application and the Vulkan version it targets. This data is optional and we leave
+it out. Once the instance exists, `volkLoadInstance` loads the instance-level
+function pointers.
+
+The pattern of the parameters is the same for nearly every object creation
+function in Vulkan:
+
+* Pointer to a struct with the creation info
+* Pointer to custom allocator callbacks, always `nullptr` here
+* Pointer to the variable that receives the handle of the new object
+
+== Creating the window surface
+
+To present rendered images to the window we need a `VkSurfaceKHR`. It belongs to
+the `VK_KHR_surface` extension, which is already enabled because it is part of
+the list returned by SDL. Creating the surface is a single SDL call. Note that it
+returns a `bool` instead of a `VkResult`:
+
+[source,c++]
+----
+VkSurfaceKHR surface;
+if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) return 1;
+----
+
+== Selecting a GPU and a queue family
+
+First list the graphics cards in the system. Lists are always queried in two
+steps: one call with `nullptr` to get the count, then a second call that fills an
+array of that size. You will see this pattern many times.
+
+[source,c++]
+----
+uint32_t gpuCount = 0;
+vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
+std::vector<VkPhysicalDevice> gpus(gpuCount);
+vkEnumeratePhysicalDevices(instance, &gpuCount, gpus.data());
+----
+
+Almost every operation in Vulkan, from drawing to uploading textures, is
+submitted to a *queue*. Queues come from *queue families*, and each family
+supports only a subset of commands. We need a family that supports graphics
+commands (`VK_QUEUE_GRAPHICS_BIT`) and that can present images to our surface.
+Presentation support is a property of the queue family, so it is queried per
+family with `vkGetPhysicalDeviceSurfaceSupportKHR`.
+
+The loop below takes the first GPU that has such a family and remembers the
+family index:
+
+[source,c++]
+----
+VkPhysicalDevice gpu         = VK_NULL_HANDLE;
+uint32_t         queueFamily = 0;
+for (auto g : gpus) {
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g, &n, nullptr);
+    std::vector<VkQueueFamilyProperties> props(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(g, &n, props.data());
+    for (uint32_t i = 0; i < n && !gpu; i++) {
+        VkBool32 present = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(g, i, surface, &present);
+        if ((props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
+            gpu         = g;
+            queueFamily = i;
+        }
+    }
+    if (gpu) break;
+}
+if (!gpu) return 1;
+----
+
+Because we only accept a family that can do both, a single queue handles
+drawing and presentation, and the rest of the program needs only this one index.
+
+== Creating the logical device
+
+The *logical device* is what we actually use to talk to the GPU. Creating it
+involves two structs. `VkDeviceQueueCreateInfo` describes the queue we want from
+our queue family. Vulkan requires a priority between `0.0` and `1.0` for every
+queue, even if there is only one. `VkDeviceCreateInfo` then references the queue
+info and lists the device extensions to enable. We need `VK_KHR_swapchain`,
+which allows presenting rendered images to a window. No special GPU features are
+required, so `pEnabledFeatures` stays `nullptr`.
+
+[source,c++]
+----
+float                   priority = 1.0f;
+VkDeviceQueueCreateInfo queueInfo{
+    .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+    .queueFamilyIndex = queueFamily,
+    .queueCount       = 1,
+    .pQueuePriorities = &priority};
+const char        *deviceExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+VkDeviceCreateInfo deviceInfo{
+    .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+    .queueCreateInfoCount    = 1,
+    .pQueueCreateInfos       = &queueInfo,
+    .enabledExtensionCount   = 1,
+    .ppEnabledExtensionNames = deviceExts};
+VkDevice device;
+VK_CHECK(vkCreateDevice(gpu, &deviceInfo, nullptr, &device));
+volkLoadDevice(device);
+----
+
+`volkLoadDevice` loads the device-level function pointers. The queue is created
+along with the device, so we only have to retrieve its handle. We use index `0`
+because we created just one queue from this family:
+
+[source,c++]
+----
+VkQueue queue;
+vkGetDeviceQueue(device, queueFamily, 0, &queue);
+----
+
+== Creating the swap chain
+
+Vulkan has no concept of a "default framebuffer", so it needs infrastructure
+that owns the images we render to before they are shown on the screen. This
+infrastructure is the *swap chain*, essentially a queue of images waiting to be
+presented. Our application acquires an image, draws to it, and returns it to the
+queue.
+
+=== Querying what the surface supports
+
+Before creating the swap chain we query the surface capabilities (minimum and
+maximum number of images, range of image sizes, current transform) and the list
+of supported surface formats:
+
+[source,c++]
+----
+VkSurfaceCapabilitiesKHR caps;
+vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps);
+
+uint32_t fmtCount = 0;
+vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fmtCount, nullptr);
+std::vector<VkSurfaceFormatKHR> formats(fmtCount);
+vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fmtCount, formats.data());
+----
+
+=== Surface format
+
+Each `VkSurfaceFormatKHR` has a `format` (color channels and type) and a
+`colorSpace`. We prefer `VK_FORMAT_B8G8R8A8_SRGB` with the sRGB color space,
+because sRGB gives more accurate perceived colors. If that combination does not
+exist, we settle for the first format in the list:
+
+[source,c++]
+----
+VkSurfaceFormatKHR format = formats[0];
+for (auto &f : formats) {
+    if (f.format == VK_FORMAT_B8G8R8A8_SRGB && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) format = f;
+}
+----
+
+NOTE: With an sRGB format the shader interpolates colors in linear color space
+and the hardware converts the result to sRGB when it is written. This is why the
+gradient of the triangle may look a bit different from the one you know from
+other tutorials.
+
+=== Swap extent
+
+The swap extent is the resolution of the swap chain images, which is almost
+always the resolution of the window _in pixels_. Vulkan tells us the size in the
+`currentExtent` member of the capabilities. Some window systems let us choose
+instead, which is signaled by setting `currentExtent.width` to the maximum value
+of `uint32_t`. In that case we ask SDL for the window size.
+
+SDL3 measures sizes in two units: window coordinates and pixels. On a high DPI
+display the window has more pixels than window coordinates, and Vulkan works in
+pixels. That is why we call `SDL_GetWindowSizeInPixels` instead of reusing the
+`800` and `600` from the window creation.
+
+[source,c++]
+----
+VkExtent2D extent = caps.currentExtent;
+if (extent.width == UINT32_MAX) { // some platforms leave the size up to us
+    int w, h;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    extent = {(uint32_t) w, (uint32_t) h};
+}
+----
+
+NOTE: A more careful program would also clamp the result to the `minImageExtent`
+and `maxImageExtent` limits of the capabilities.
+
+=== Creating the swap chain
+
+We ask for one image more than the minimum. Staying at the minimum can force us to
+wait for the driver before we can acquire another image. A `maxImageCount` of `0`
+means that there is no maximum, which the expression below takes into account.
+Then the swap chain is described and created:
+
+[source,c++]
+----
+uint32_t imageCount = std::min(caps.minImageCount + 1, caps.maxImageCount ? caps.maxImageCount : UINT32_MAX);
+VkSwapchainCreateInfoKHR swapchainInfo{
+    .sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+    .surface          = surface,
+    .minImageCount    = imageCount,
+    .imageFormat      = format.format,
+    .imageColorSpace  = format.colorSpace,
+    .imageExtent      = extent,
+    .imageArrayLayers = 1,
+    .imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    .preTransform     = caps.currentTransform,
+    .compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+    .presentMode      = VK_PRESENT_MODE_FIFO_KHR, // always available
+    .clipped          = VK_TRUE};
+VkSwapchainKHR swapchain;
+VK_CHECK(vkCreateSwapchainKHR(device, &swapchainInfo, nullptr, &swapchain));
+----
+
+The most important members are:
+
+* `imageArrayLayers` is `1` unless you develop a stereoscopic 3D application.
+* `imageUsage` says what the images are used for. We render directly into them,
+so they are color attachments.
+* `imageSharingMode` is `VK_SHARING_MODE_EXCLUSIVE`, which gives the best
+performance. This is possible because the same queue family draws and presents.
+* `preTransform` is set to the current transform, which means "no additional
+transformation".
+* `compositeAlpha` decides whether the alpha channel is used for blending with
+other windows. We almost always want to ignore it.
+* `presentMode` determines when images are shown on the screen.
+* `clipped` set to `VK_TRUE` means that we do not care about the color of pixels
+that are hidden, for example by another window.
+* `oldSwapchain` is left as `VK_NULL_HANDLE`. It is only needed when a swap
+chain is recreated, for example after the window was resized, which this program
+does not do.
+
+There are four possible present modes:
+
+* `VK_PRESENT_MODE_IMMEDIATE_KHR`: Images are shown right away, which may result
+in tearing.
+* `VK_PRESENT_MODE_FIFO_KHR`: The swap chain is a queue. The display takes an
+image from its front at every refresh, the program inserts rendered images at
+the back and waits if the queue is full. This is similar to vertical sync.
+* `VK_PRESENT_MODE_FIFO_RELAXED_KHR`: Like FIFO, but if the application is late
+the image is shown immediately, which may result in tearing.
+* `VK_PRESENT_MODE_MAILBOX_KHR`: Like FIFO, but queued images are replaced by
+newer ones instead of blocking the application. This allows rendering as fast as
+possible without tearing.
+
+Only `VK_PRESENT_MODE_FIFO_KHR` is guaranteed to be available, so it is the
+simplest choice. Note that `VK_PRESENT_MODE_IMMEDIATE_KHR` is the zero value of
+the enumeration. If we left `presentMode` out, the zero initialization would
+silently select the mode that tears.
+
+=== Retrieving the images
+
+The swap chain creates its own `VkImage` objects. We only requested a minimum
+number of them, so the implementation may have created more. That is why we
+query the final count first, which overwrites `imageCount`, and then fetch the
+handles:
+
+[source,c++]
+----
+vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr);
+std::vector<VkImage> images(imageCount);
+vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data());
+----
+
+== Creating the render pass
+
+A *render pass* tells Vulkan which attachments will be used while rendering and
+how they are treated. In our case there is a single color attachment, one of the
+swap chain images.
+
+[source,c++]
+----
+VkAttachmentDescription attachment{
+    .format      = format.format,
+    .samples     = VK_SAMPLE_COUNT_1_BIT,
+    .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+    .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+    .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+----
+
+The `format` must match the swap chain images and `samples` is `1` because we do
+not use multisampling. The `loadOp` and `storeOp` say what happens to the data
+before and after rendering:
+
+* `VK_ATTACHMENT_LOAD_OP_CLEAR` clears the attachment to a constant at the start,
+here black. The other choices are to keep the existing contents or to not care
+about them.
+* `VK_ATTACHMENT_STORE_OP_STORE` stores the rendered contents so that they can be
+shown on the screen. The alternative is to not care about the contents afterwards.
+
+The stencil operations only apply to formats with a stencil aspect, so they are
+irrelevant for a color format and stay zero.
+
+Images in Vulkan have a *layout* that depends on how they are going to be used.
+The `initialLayout` is the layout before the render pass. It is left at zero,
+`VK_IMAGE_LAYOUT_UNDEFINED`, which means that we do not care about the previous
+contents. That is fine because we clear the image anyway. The `finalLayout` is
+the layout the render pass automatically transitions the image to when it
+finishes. We want to present the image afterwards, so it is
+`VK_IMAGE_LAYOUT_PRESENT_SRC_KHR`.
+
+A render pass consists of one or more *subpasses*. We need only one. A subpass
+references attachments through `VkAttachmentReference`. The `attachment` is the
+index in the attachment array of the render pass, and the `layout` is the layout
+the attachment gets during the subpass. The reference index is also what links
+the attachment to the `SV_Target` output of the fragment shader.
+
+[source,c++]
+----
+VkAttachmentReference colorRef{
+    .attachment = 0,
+    .layout     = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+VkSubpassDescription subpass{
+    .pipelineBindPoint    = VK_PIPELINE_BIND_POINT_GRAPHICS,
+    .colorAttachmentCount = 1,
+    .pColorAttachments    = &colorRef};
+----
+
+Finally we need a *subpass dependency*. At the beginning of a render pass the
+image is automatically transitioned to the right layout, but by default this
+happens at the very start of the pipeline, before we have acquired the image from
+the swap chain. The dependency below makes the transition wait until the color
+attachment output stage. `VK_SUBPASS_EXTERNAL` refers to the implicit work before
+the render pass, and `0` is our only subpass. In the submit call later we wait on
+the same pipeline stage.
+
+[source,c++]
+----
+VkSubpassDependency dependency{
+    .srcSubpass    = VK_SUBPASS_EXTERNAL,
+    .dstSubpass    = 0,
+    .srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    .dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+----
+
+Now everything can be combined into the render pass:
+
+[source,c++]
+----
+VkRenderPassCreateInfo renderPassInfo{
+    .sType           = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+    .attachmentCount = 1,
+    .pAttachments    = &attachment,
+    .subpassCount    = 1,
+    .pSubpasses      = &subpass,
+    .dependencyCount = 1,
+    .pDependencies   = &dependency};
+VkRenderPass renderPass;
+VK_CHECK(vkCreateRenderPass(device, &renderPassInfo, nullptr, &renderPass));
+----
+
+== Image views and framebuffers
+
+To use a `VkImage` in the render pipeline we need a `VkImageView`, which
+describes how to access the image and which part of it. A *framebuffer* then
+binds the image views to the attachments of the render pass. Which swap chain
+image we draw to depends on what the swap chain returns when we acquire one, so
+we create an image view and a framebuffer for every swap chain image:
+
+[source,c++]
+----
+std::vector<VkFramebuffer> framebuffers(imageCount);
+for (uint32_t i = 0; i < imageCount; i++) {
+    VkImageViewCreateInfo viewInfo{
+        .sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image            = images[i],
+        .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+        .format           = format.format,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageView view;
+    VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &view));
+
+    VkFramebufferCreateInfo framebufferInfo{
+        .sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass      = renderPass,
+        .attachmentCount = 1,
+        .pAttachments    = &view,
+        .width           = extent.width,
+        .height          = extent.height,
+        .layers          = 1};
+    VK_CHECK(vkCreateFramebuffer(device, &framebufferInfo, nullptr, &framebuffers[i]));
+}
+----
+
+In the image view, `viewType` and `format` say how the image data is interpreted:
+a 2D texture in the swap chain's format. The `components` member could swizzle the
+color channels. It stays zero, which is `VK_COMPONENT_SWIZZLE_IDENTITY` for every
+channel. The `subresourceRange` says that the image is a color target with one
+mip level and one layer.
+
+For the framebuffer we specify the render pass it has to be compatible with, the
+image views that are bound to the attachments, the size and the number of
+layers, which is `1` for our single images.
+
+== Shaders
+
+=== The shader code
+
+Normally the vertices are loaded from a vertex buffer, but creating one in Vulkan
+is not trivial. To get a triangle on the screen as soon as possible, the
+coordinates and colors are hard-coded in the vertex shader instead. The shader
+is written in Slang and contains both stages:
+
+[source,slang]
+----
+static float2 positions[3] = float2[](
+    float2(0.0, -0.5),
+    float2(0.5, 0.5),
+    float2(-0.5, 0.5)
+);
+
+static float3 colors[3] = float3[](
+    float3(1.0, 0.0, 0.0),
+    float3(0.0, 1.0, 0.0),
+    float3(0.0, 0.0, 1.0)
+);
+
+struct VertexOutput {
+    float3 color;
+    float4 sv_position : SV_Position;
+};
+
+[shader("vertex")]
+VertexOutput vertMain(uint vid : SV_VertexID) {
+    VertexOutput output;
+    output.sv_position = float4(positions[vid], 0.0, 1.0);
+    output.color = colors[vid];
+    return output;
+}
+
+[shader("fragment")]
+float4 fragMain(VertexOutput inVert) : SV_Target
+{
+    float3 color = inVert.color;
+    return float4(color, 1.0);
+}
+----
+
+The `vertMain` function is invoked for every vertex. The `SV_VertexID` input
+contains the index of the current vertex. Normally that is an index into a vertex
+buffer, but here it indexes the hard-coded arrays. The position is combined with
+`z = 0` and `w = 1` to form a position in clip coordinates. Because `w` is `1`,
+the division that converts clip coordinates to normalized device coordinates does
+not change anything. `SV_Position` marks this member as the output position. The
+color is passed along in the same struct, so it is interpolated across the
+triangle.
+
+The `fragMain` function is invoked for every fragment covered by the triangle. It
+receives the interpolated color and returns it as a 4-component vector with
+red, green, blue and alpha in the range `[0, 1]`. `SV_Target` marks the return
+value as a color that is written to the framebuffer.
+
+Some things are worth pointing out if you know other shading languages:
+
+* There are no binding instructions. Slang infers bindings from the order of
+declaration, and the arrays are `static` to tell the compiler that we need no
+bindings for them.
+* The entry points are called `vertMain` and `fragMain` instead of `main`.
+Slang and SPIR-V both support multiple entry points in one file, so both stages
+can live in the same file and the same shader module. The entry point is chosen
+by name when the pipeline is created.
+
+=== Compiling the shader
+
+The Slang file has to be compiled to SPIR-V. `-fvk-use-entrypoint-name` keeps the
+names of the entry points and `-entry` selects the two functions to include:
+
+[source,sh]
+----
+slangc 08_shader_base.slang -target spirv -profile spirv_1_4 -emit-spirv-directly \
+    -fvk-use-entrypoint-name -entry vertMain -entry fragMain -o shader.spv
+----
+
+=== Loading the shader
+
+The helper code below reads all bytes of the file into a `std::vector<char>`. The
+file is opened with two flags: `ate` starts reading at the end, so that the read
+position gives us the file size for allocating the buffer, and `binary` avoids
+text transformations. After that we seek back to the beginning and read the
+whole file at once.
+
+[source,c++]
+----
+std::ifstream file(SHADER_FILE_PATH, std::ios::ate | std::ios::binary);
+if (!file) return 1;
+std::vector<char> code((size_t) file.tellg());
+file.seekg(0);
+file.read(code.data(), code.size());
+----
+
+=== Creating the shader module
+
+The bytecode has to be wrapped in a `VkShaderModule`. The size is given in bytes,
+but the code pointer is a `uint32_t` pointer, so we cast it. The data must
+satisfy the alignment requirements of `uint32_t`, which the default allocator of
+`std::vector` guarantees.
+
+[source,c++]
+----
+VkShaderModuleCreateInfo shaderInfo{
+    .sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+    .codeSize = code.size(),
+    .pCode    = (const uint32_t *) code.data()};
+VkShaderModule shader;
+VK_CHECK(vkCreateShaderModule(device, &shaderInfo, nullptr, &shader));
+----
+
+A shader module is only a thin wrapper around the bytecode. The compilation to
+machine code for the GPU happens when the graphics pipeline is created.
+
+== Creating the graphics pipeline
+
+In Vulkan almost all pipeline state is baked into one immutable pipeline object.
+We create it from the shader stages, the fixed-function state, a pipeline layout
+and the render pass.
+
+=== Shader stages
+
+Each programmable stage is described by a `VkPipelineShaderStageCreateInfo`. It
+names the pipeline stage, the shader module and the entry point to invoke. Both
+stages use the same module and differ in the entry point:
+
+[source,c++]
+----
+VkPipelineShaderStageCreateInfo stages[] = {
+    {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader, .pName = "vertMain"},
+    {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader, .pName = "fragMain"}};
+----
+
+=== Fixed-function state
+
+The viewport describes the region of the framebuffer that is rendered to. It
+almost always spans from `(0, 0)` to `(width, height)` with depth values from
+`0.0` to `1.0`. The scissor rectangle defines in which region pixels are actually
+stored; pixels outside of it are discarded. A viewport transforms, while a scissor
+acts as a filter. We use the full swap chain extent for both. The swap chain size
+can differ from the window size, so we use `extent` here.
+
+Both are static parts of the pipeline, which makes them immutable. They could also
+be dynamic state that is set while recording the command buffer, which is more
+flexible when the window can be resized, but the program does not need that.
+
+[source,c++]
+----
+VkViewport viewport{0, 0, (float) extent.width, (float) extent.height, 0, 1};
+VkRect2D   scissor{{0, 0}, extent};
+----
+
+The remaining states are configured with these structs:
+
+[source,c++]
+----
+VkPipelineVertexInputStateCreateInfo   vertexInput{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+VkPipelineInputAssemblyStateCreateInfo inputAssembly{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+VkPipelineViewportStateCreateInfo      viewportState{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &viewport, .scissorCount = 1, .pScissors = &scissor};
+VkPipelineRasterizationStateCreateInfo rasterizer{.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f};
+VkPipelineMultisampleStateCreateInfo   multisampling{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+----
+
+* *Vertex input* describes the format of the vertex data passed to the vertex
+shader. We hard-coded the data in the shader, so nothing has to be loaded and the
+struct only needs `sType`.
+* *Input assembly* says what kind of geometry is drawn from the vertices.
+`VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` makes a triangle from every three vertices.
+Primitive restart stays disabled.
+* *Viewport state* references the viewport and the scissor rectangle.
+* *Rasterizer* turns the geometry into fragments. `VK_POLYGON_MODE_FILL` fills the
+whole polygon, and `lineWidth` has to be `1.0` unless the `wideLines` GPU
+feature is enabled. Culling is off because `cullMode` is zero, which is
+`VK_CULL_MODE_NONE`, so the triangle is visible regardless of its winding order.
+Depth clamping, depth bias and rasterizer discard are all disabled by their zero
+values.
+* *Multisampling* is one way to perform anti-aliasing. We keep it disabled by
+using a single sample per pixel.
+
+There is no depth or stencil buffer, so the pipeline gets no depth/stencil state.
+
+After the fragment shader returns a color, it is combined with the color that is
+already in the framebuffer. This is called *color blending*. The attachment
+state configures it per framebuffer and the second struct holds the global
+settings. Because `blendEnable` is `VK_FALSE` and logic operations are disabled,
+the new color simply replaces the old one. The `colorWriteMask` lets all four
+channels through.
+
+[source,c++]
+----
+VkPipelineColorBlendAttachmentState blendAttachment{
+    .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
+VkPipelineColorBlendStateCreateInfo colorBlending{
+    .sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+    .attachmentCount = 1,
+    .pAttachments    = &blendAttachment};
+----
+
+=== Pipeline layout
+
+Shaders can use uniform values and push constants, which are specified through a
+`VkPipelineLayout`. We do not use any, but the pipeline still requires a layout,
+so we create an empty one:
+
+[source,c++]
+----
+VkPipelineLayoutCreateInfo layoutInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+VkPipelineLayout           pipelineLayout;
+VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &pipelineLayout));
+----
+
+=== Putting it together
+
+Now all of these structures and objects can be combined into the graphics
+pipeline: the shader stages, the fixed-function state, the pipeline layout and
+the render pass. The `subpass` member is the index of the subpass in which the
+pipeline will be used, which is `0`.
+
+[source,c++]
+----
+VkGraphicsPipelineCreateInfo pipelineInfo{
+    .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+    .stageCount          = 2,
+    .pStages             = stages,
+    .pVertexInputState   = &vertexInput,
+    .pInputAssemblyState = &inputAssembly,
+    .pViewportState      = &viewportState,
+    .pRasterizationState = &rasterizer,
+    .pMultisampleState   = &multisampling,
+    .pColorBlendState    = &colorBlending,
+    .layout              = pipelineLayout,
+    .renderPass          = renderPass};
+VkPipeline pipeline;
+VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline));
+----
+
+`vkCreateGraphicsPipelines` can create multiple pipelines from multiple create
+infos in a single call, so it takes a count and an array. The second parameter,
+here `VK_NULL_HANDLE`, is an optional pipeline cache that can speed up pipeline
+creation.
+
+== Command buffer
+
+Commands in Vulkan, like drawing operations, are not executed directly through
+function calls. You record them in a *command buffer* and submit it to a queue.
+That way Vulkan can process all commands together.
+
+Command buffers are allocated from a *command pool*, which manages the memory
+that stores them. A pool can only allocate command buffers for one queue family,
+and we use the graphics family. The flag
+`VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT` allows buffers to be reset and
+recorded again individually, which we do every frame.
+
+[source,c++]
+----
+VkCommandPoolCreateInfo poolInfo{
+    .sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+    .flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+    .queueFamilyIndex = queueFamily};
+VkCommandPool commandPool;
+VK_CHECK(vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool));
+----
+
+The command buffer is allocated with `vkAllocateCommandBuffers`. A *primary*
+command buffer can be submitted to a queue, while a secondary one can only be
+called from primary buffers. We need just one primary buffer.
+
+[source,c++]
+----
+VkCommandBufferAllocateInfo allocInfo{
+    .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    .commandPool        = commandPool,
+    .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+    .commandBufferCount = 1};
+VkCommandBuffer cmd;
+VK_CHECK(vkAllocateCommandBuffers(device, &allocInfo, &cmd));
+----
+
+== Synchronization objects
+
+Many Vulkan functions that start work on the GPU are asynchronous: they return
+before the work is finished, and the order of execution is up to us. Two
+primitives are used for that:
+
+* A *semaphore* orders operations on the GPU. One operation signals it when it
+finishes and another waits for it before it begins.
+* A *fence* lets the CPU wait for the GPU. We attach it to a submission and
+the host can wait until it is signaled. Unlike a semaphore, a fence has to be
+reset manually.
+
+We need one semaphore to signal that an image has been acquired and is ready for
+rendering, one semaphore to signal that rendering has finished and the image can
+be presented, and one fence to make sure that only one frame is rendered at a
+time. The CPU must not record new commands into the command buffer while the GPU
+is still using it.
+
+The fence is created in the signaled state. Otherwise the very first wait in the
+main loop would block forever, because there is no previous frame that could
+signal it.
+
+[source,c++]
+----
+VkSemaphoreCreateInfo semaphoreInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+VkFenceCreateInfo     fenceInfo{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+VkSemaphore           imageAvailable, renderFinished;
+VkFence               inFlight;
+VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &imageAvailable));
+VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &renderFinished));
+VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &inFlight));
+----
+
+== Drawing frames
+
+Rendering a frame in Vulkan consists of these steps:
+
+* Wait for the previous frame to finish
+* Acquire an image from the swap chain
+* Record a command buffer that draws onto that image
+* Submit the recorded command buffer
+* Present the image
+
+These steps run inside the main loop together with the handling of window events.
+The loop keeps going until the window is closed or the Escape key is pressed:
+
+[source,c++]
+----
+for (bool running = true; running;) {
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE)) running = false;
+    }
+
+    ...
+}
+----
+
+=== Waiting and acquiring an image
+
+At the start of a frame we wait for the fence of the previous frame and reset it
+manually. The timeout of `UINT64_MAX` effectively disables the timeout. Then we
+acquire the next image from the swap chain. The `imageAvailable` semaphore is
+signaled when the presentation engine has finished using the image, which is the
+point from which we may draw to it. The index of the image is written to
+`imageIndex`:
+
+[source,c++]
+----
+vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX);
+vkResetFences(device, 1, &inFlight);
+
+uint32_t imageIndex;
+vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, imageAvailable, VK_NULL_HANDLE, &imageIndex);
+----
+
+=== Recording the command buffer
+
+The command buffer is reset and recorded again every frame. Drawing begins by
+starting the render pass. We pass the framebuffer that belongs to the acquired
+image, the render area, which should match the size of the attachments, and the
+clear value that is used by `VK_ATTACHMENT_LOAD_OP_CLEAR`: black with full
+opacity. `VK_SUBPASS_CONTENTS_INLINE` means that the commands are stored in this
+command buffer itself and not in secondary command buffers.
+
+After binding the graphics pipeline, `vkCmdDraw` draws the triangle. Its
+parameters are the vertex count (we have no vertex buffer, but still three
+vertices), the instance count (`1` when not using instancing), the first vertex
+and the first instance. Everything else has already been defined in the pipeline,
+which is why the draw call is so short. The functions that record commands start
+with `vkCmd` and return `void`.
+
+[source,c++]
+----
+VkClearValue             clear = {{{0.0f, 0.0f, 0.0f, 1.0f}}};
+VkCommandBufferBeginInfo beginInfo{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+VkRenderPassBeginInfo    passBegin{
+    .sType           = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+    .renderPass      = renderPass,
+    .framebuffer     = framebuffers[imageIndex],
+    .renderArea      = {{0, 0}, extent},
+    .clearValueCount = 1,
+    .pClearValues    = &clear};
+vkResetCommandBuffer(cmd, 0);
+vkBeginCommandBuffer(cmd, &beginInfo);
+vkCmdBeginRenderPass(cmd, &passBegin, VK_SUBPASS_CONTENTS_INLINE);
+vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+vkCmdDraw(cmd, 3, 1, 0, 0);
+vkCmdEndRenderPass(cmd);
+vkEndCommandBuffer(cmd);
+----
+
+=== Submitting
+
+The submit info says which semaphores to wait for before execution begins, in
+which pipeline stage to wait, which command buffer to run and which semaphore to
+signal afterwards. We wait with writing colors until the image is available. In
+theory the implementation can already start with the vertex shader while the
+image is not yet available. The fence is signaled when the commands have
+finished, so the CPU knows when it is safe to reuse the command buffer.
+
+[source,c++]
+----
+VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+VkSubmitInfo         submitInfo{
+    .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+    .waitSemaphoreCount   = 1,
+    .pWaitSemaphores      = &imageAvailable,
+    .pWaitDstStageMask    = &waitStage,
+    .commandBufferCount   = 1,
+    .pCommandBuffers      = &cmd,
+    .signalSemaphoreCount = 1,
+    .pSignalSemaphores    = &renderFinished};
+vkQueueSubmit(queue, 1, &submitInfo, inFlight);
+----
+
+=== Presenting
+
+The last step returns the image to the swap chain so that it is shown on the
+screen. Presentation waits on `renderFinished`, which makes sure that the
+triangle has been drawn first. We name the swap chain and the index of the image
+to present:
+
+[source,c++]
+----
+VkPresentInfoKHR presentInfo{
+    .sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+    .waitSemaphoreCount = 1,
+    .pWaitSemaphores    = &renderFinished,
+    .swapchainCount     = 1,
+    .pSwapchains        = &swapchain,
+    .pImageIndices      = &imageIndex};
+vkQueuePresentKHR(queue, &presentInfo);
+----
+
+The return values of `vkAcquireNextImageKHR` and `vkQueuePresentKHR` are not
+checked in this program, because their failure does not necessarily mean that the
+program has to stop. For example, they report when the swap chain no longer
+matches the window.
+
+== Finishing up
+
+All of this work is asynchronous. When the loop ends, the GPU may still be
+executing the last frames, so we wait with `vkDeviceWaitIdle` until all queues
+are idle before leaving the program.
+
+[source,c++]
+----
+// No vkDestroy* calls: the OS and driver release everything at exit
+vkDeviceWaitIdle(device);
+return 0;
+----
+
+This program does not destroy any Vulkan objects, and it does not call
+`SDL_DestroyWindow` or `SDL_Quit` either. Everything is released when the process
+exits. If you extend the program, destroy the objects in reverse order of their
+creation with the matching `vkDestroy*` functions.
+
+== What this version leaves out
+
+To keep the program as short as possible, some things were deliberately left out:
+
+* *Validation layers.* Vulkan does very little error checking by itself. The
+`VK_LAYER_KHRONOS_validation` layer from the Vulkan SDK checks calls against the
+specification and is the best way to find mistakes. You can enable it without
+changing the code by setting the environment variable
+`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` or by using the Vulkan
+Configurator that comes with the SDK.
+* *Cleanup.* As described above, the objects are not destroyed explicitly.
+* *Swap chain recreation.* The swap chain is created once. If the window is
+resized or minimized, the swap chain, the framebuffers and, with the static
+viewport used here, the pipeline would have to be recreated.
+* *Error handling while drawing.* The results of acquiring and presenting images
+are ignored.
+* *Multiple frames in flight.* A single fence makes the CPU wait for every frame
+to finish before it starts the next one. Using several sets of command buffers
+and synchronization objects lets the CPU work ahead.
+* *Vertex buffers.* The triangle is hard-coded in the vertex shader.
+
+== Conclusion
+
+About 300 lines of code later, we have a colored triangle on the screen.
+Bootstrapping a Vulkan program is a lot of work, but the take-away message is
+that Vulkan gives you an immense amount of control through its explicitness. Take
+some time to reread the code and build a mental model of the purpose of all of
+the Vulkan objects and how they relate to each other.
