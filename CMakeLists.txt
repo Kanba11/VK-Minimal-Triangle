@@ -24,7 +24,7 @@ FetchContent_Declare(volk
     GIT_SHALLOW    TRUE)
 FetchContent_MakeAvailable(volk)
 
-find_package(SDL3 CONFIG QUIET)
+find_package(SDL3 CONFIG)
 if(NOT SDL3_FOUND)
     message(STATUS "SDL3 not found on the system: fetching from GitHub")
     set(SDL_SHARED OFF CACHE BOOL "" FORCE)
