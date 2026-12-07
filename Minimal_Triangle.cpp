@@ -8,6 +8,7 @@
 #include <fstream>
 #include <vector>
 
+// Conventions used in the code
 #define VK_CHECK(x)                                              \
 	do {                                                         \
 		if ((x) != VK_SUCCESS) {                                 \
@@ -17,9 +18,11 @@
 	} while (0)
 
 int main() {
+	// Creating the window
 	SDL_Init(SDL_INIT_VIDEO);
 	SDL_Window *window = SDL_CreateWindow("Vulkan", 800, 600, SDL_WINDOW_VULKAN);
 
+	// Creating an instance
 	VK_CHECK(volkInitialize());
 
 	uint32_t             extCount = 0;
@@ -32,10 +35,12 @@ int main() {
 	VK_CHECK(vkCreateInstance(&instanceInfo, nullptr, &instance));
 	volkLoadInstance(instance);
 
+	// Creating the window surface
 	VkSurfaceKHR surface;
 	if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface))
 		return 1;
 
+	// Selecting a GPU and a queue family
 	uint32_t gpuCount = 0;
 	vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
 	std::vector<VkPhysicalDevice> gpus(gpuCount);
@@ -62,6 +67,7 @@ int main() {
 	if (!gpu)
 		return 1;
 
+	// Creating the logical device
 	float                   priority = 1.0f;
 	VkDeviceQueueCreateInfo queueInfo{
 	    .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -82,6 +88,7 @@ int main() {
 	VkQueue queue;
 	vkGetDeviceQueue(device, queueFamily, 0, &queue);
 
+	// Querying what the surface supports
 	VkSurfaceCapabilitiesKHR caps;
 	vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps);
 
@@ -89,12 +96,14 @@ int main() {
 	vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fmtCount, nullptr);
 	std::vector<VkSurfaceFormatKHR> formats(fmtCount);
 	vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fmtCount, formats.data());
+	// Surface format
 	VkSurfaceFormatKHR format = formats[0];
 	for (auto &f : formats) {
 		if (f.format == VK_FORMAT_B8G8R8A8_SRGB && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
 			format = f;
 	}
 
+	// Swap extent
 	VkExtent2D extent = caps.currentExtent;
 	if (extent.width == UINT32_MAX) {
 		int w, h;
@@ -102,6 +111,7 @@ int main() {
 		extent = {(uint32_t) w, (uint32_t) h};
 	}
 
+	// Creating the swap chain
 	uint32_t                 imageCount = std::min(caps.minImageCount + 1, caps.maxImageCount ? caps.maxImageCount : UINT32_MAX);
 	VkSwapchainCreateInfoKHR swapchainInfo{
 	    .sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -120,10 +130,12 @@ int main() {
 	VkSwapchainKHR swapchain;
 	VK_CHECK(vkCreateSwapchainKHR(device, &swapchainInfo, nullptr, &swapchain));
 
+	// Retrieving the images
 	vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr);
 	std::vector<VkImage> images(imageCount);
 	vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data());
 
+	// Creating the render pass
 	VkAttachmentDescription attachment{
 	    .format      = format.format,
 	    .samples     = VK_SAMPLE_COUNT_1_BIT,
@@ -154,6 +166,7 @@ int main() {
 	VkRenderPass renderPass;
 	VK_CHECK(vkCreateRenderPass(device, &renderPassInfo, nullptr, &renderPass));
 
+	// Image views and framebuffers
 	std::vector<VkFramebuffer> framebuffers(imageCount);
 	for (uint32_t i = 0; i < imageCount; i++) {
 		VkImageViewCreateInfo viewInfo{
@@ -176,6 +189,7 @@ int main() {
 		VK_CHECK(vkCreateFramebuffer(device, &framebufferInfo, nullptr, &framebuffers[i]));
 	}
 
+	// Loading the shader
 	std::ifstream file(SHADER_FILE_PATH, std::ios::ate | std::ios::binary);
 	if (!file)
 		return 1;
@@ -183,6 +197,7 @@ int main() {
 	file.seekg(0);
 	file.read(code.data(), code.size());
 
+	// Creating the shader module
 	VkShaderModuleCreateInfo shaderInfo{
 	    .sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
 	    .codeSize = code.size(),
@@ -190,10 +205,12 @@ int main() {
 	VkShaderModule shader;
 	VK_CHECK(vkCreateShaderModule(device, &shaderInfo, nullptr, &shader));
 
+	// Shader stages
 	VkPipelineShaderStageCreateInfo stages[] = {
 	    {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader, .pName = "vertMain"},
 	    {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader, .pName = "fragMain"}};
 
+	// Fixed-function state
 	VkViewport viewport{0, 0, (float) extent.width, (float) extent.height, 0, 1};
 	VkRect2D   scissor{{0, 0}, extent};
 
@@ -210,10 +227,12 @@ int main() {
 	    .attachmentCount = 1,
 	    .pAttachments    = &blendAttachment};
 
+	// Pipeline layout
 	VkPipelineLayoutCreateInfo layoutInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 	VkPipelineLayout           pipelineLayout;
 	VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &pipelineLayout));
 
+	// Putting it together
 	VkGraphicsPipelineCreateInfo pipelineInfo{
 	    .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
 	    .stageCount          = 2,
@@ -229,6 +248,7 @@ int main() {
 	VkPipeline pipeline;
 	VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline));
 
+	// Command buffer
 	VkCommandPoolCreateInfo poolInfo{
 	    .sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 	    .flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -244,6 +264,7 @@ int main() {
 	VkCommandBuffer cmd;
 	VK_CHECK(vkAllocateCommandBuffers(device, &allocInfo, &cmd));
 
+	// Synchronization objects
 	VkSemaphoreCreateInfo semaphoreInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
 	VkFenceCreateInfo     fenceInfo{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
 	VkSemaphore           imageAvailable, renderFinished;
@@ -252,6 +273,7 @@ int main() {
 	VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &renderFinished));
 	VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &inFlight));
 
+	// Drawing frames
 	for (bool running = true; running;) {
 		SDL_Event e;
 		while (SDL_PollEvent(&e)) {
@@ -259,12 +281,14 @@ int main() {
 				running = false;
 		}
 
+		// Waiting and acquiring an image
 		vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX);
 		vkResetFences(device, 1, &inFlight);
 
 		uint32_t imageIndex;
 		vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, imageAvailable, VK_NULL_HANDLE, &imageIndex);
 
+		// Recording the command buffer
 		VkClearValue             clear = {{{0.0f, 0.0f, 0.0f, 1.0f}}};
 		VkCommandBufferBeginInfo beginInfo{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 		VkRenderPassBeginInfo    passBegin{
@@ -282,6 +306,7 @@ int main() {
 		vkCmdEndRenderPass(cmd);
 		vkEndCommandBuffer(cmd);
 
+		// Submitting
 		VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		VkSubmitInfo         submitInfo{
 		    .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -294,6 +319,7 @@ int main() {
 		    .pSignalSemaphores    = &renderFinished};
 		vkQueueSubmit(queue, 1, &submitInfo, inFlight);
 
+		// Presenting
 		VkPresentInfoKHR presentInfo{
 		    .sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
 		    .waitSemaphoreCount = 1,
@@ -304,6 +330,7 @@ int main() {
 		vkQueuePresentKHR(queue, &presentInfo);
 	}
 
+	// Finishing up
 	vkDeviceWaitIdle(device);
 	return 0;
 }
