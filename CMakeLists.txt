@@ -10,25 +10,41 @@ set(FETCHCONTENT_QUIET OFF)
 
 set(VULKAN_SDK_VERSION 1.4.363)
 
-FetchContent_Declare(Vulkan-Headers
-    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
-    GIT_TAG        v${VULKAN_SDK_VERSION}
-    GIT_SHALLOW    TRUE)
-FetchContent_MakeAvailable(Vulkan-Headers)
+find_package(Vulkan)
 
-set(VOLK_HEADERS_ONLY   ON  CACHE BOOL "" FORCE)
-set(VOLK_PULL_IN_VULKAN OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(volk
-    GIT_REPOSITORY https://github.com/zeux/volk.git
-    GIT_TAG        vulkan-sdk-${VULKAN_SDK_VERSION}.0
-    GIT_SHALLOW    TRUE)
-FetchContent_MakeAvailable(volk)
+if(NOT TARGET Vulkan::Headers)
+    include(FetchContent)
+    set(VULKAN_SDK_VERSION 1.4.363)
+    FetchContent_Declare(Vulkan-Headers
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG        v${VULKAN_SDK_VERSION}
+        GIT_SHALLOW    TRUE)
+    FetchContent_MakeAvailable(Vulkan-Headers)
+endif()
 
+# volk
+find_package(volk CONFIG)
+
+if(NOT TARGET volk::volk_headers)
+    message(STATUS "volk not found on the system: fetching from GitHub")
+    include(FetchContent)
+    set(VOLK_HEADERS_ONLY   ON  CACHE BOOL "" FORCE)
+    set(VOLK_PULL_IN_VULKAN OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(volk
+        GIT_REPOSITORY https://github.com/zeux/volk.git
+        GIT_TAG        vulkan-sdk-${VULKAN_SDK_VERSION}.0
+        GIT_SHALLOW    TRUE)
+    FetchContent_MakeAvailable(volk)
+endif()
+
+# SDL3
 find_package(SDL3 CONFIG)
-if(NOT SDL3_FOUND)
+
+if(NOT TARGET SDL3::SDL3)
     message(STATUS "SDL3 not found on the system: fetching from GitHub")
-    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-    set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+    include(FetchContent)
+    set(SDL_SHARED       OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC       ON  CACHE BOOL "" FORCE)
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(SDL3
         GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
