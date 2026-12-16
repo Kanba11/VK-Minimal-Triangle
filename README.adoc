@@ -1,0 +1,41 @@
+= VK Minimal Triangle
+
+This repository demonstrates how to display a triangle using the Vulkan C API with as little code as possible.
+The code is approximately 300 lines long; please refer to link:https://github.com/Kanba11/VK-Minimal-Triangle/blob/main/docs/Minimal_Triangle.adoc[docs/Minimal-Triangle.adoc] for an explanation of the code.
+
+== build 
+First, ensure that the `cmake` and `slangc` commands are available for use.
+
+----
+cmake --version
+----
+----
+slangc -v
+----
+
+To use slangc, install it from link:https://vulkan.lunarg.com/sdk/home[Vulkan SDK] or link:https://github.com/shader-slang/slang/releases[shader-slang/slang] and specify the path.
+
+You can build on all operating systems—Windows, MacOS, and Linux—using the following command.
+
+----
+git clone https://github.com/Kanba11/VK-Minimal-Triangle.git
+----
+
+----
+cd VK-Minimal-Triangle/
+----
+
+----
+cmake -S . -B build
+----
+
+----
+cmake --build build
+----
+
+On macOS and Linux, you can run it using the following command:
+
+[source,shell]
+----
+./build/Minimal_Triangle
+----
