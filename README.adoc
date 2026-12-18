@@ -1,21 +1,39 @@
 = VK Minimal Triangle
 
-This repository demonstrates how to display a triangle using the Vulkan C API with as little code as possible.
-The code is approximately 300 lines long; please refer to link:https://github.com/Kanba11/VK-Minimal-Triangle/blob/main/docs/Minimal_Triangle.adoc[docs/Minimal-Triangle.adoc] for an explanation of the code.
+This repository demonstrates how to render a triangle using the Vulkan C API with minimal code.
+The implementation consists of approximately 300 lines of code; see link:https://github.com/Kanba11/VK-Minimal-Triangle/blob/main/docs/Minimal_Triangle.adoc[docs/Minimal-Triangle.adoc] for an explanation of the code.
 
-== build 
-First, ensure that the `cmake` and `slangc` commands are available for use.
+== Requirements
 
+The following tools are required:
+
+* link:https://cmake.org/download/[CMake]
+* link:https://vulkan.lunarg.com/sdk/home[Vulkan SDK] or link:https://github.com/shader-slang/slang/releases[Slang Compiler]
+
+Specify the path and verify that the following command works.
 ----
 cmake --version
 ----
+
 ----
 slangc -v
 ----
 
-To use slangc, install it from link:https://vulkan.lunarg.com/sdk/home[Vulkan SDK] or link:https://github.com/shader-slang/slang/releases[shader-slang/slang] and specify the path.
+=== Dependencies
 
-You can build on all operating systems—Windows, MacOS, and Linux—using the following command.
+The following libraries are automatically downloaded and configured using CMake FetchContent if they are not already available on the system:
+
+* link:https://github.com/KhronosGroup/Vulkan-Headers[Vulkan-Headers]
+* link:https://github.com/zeux/volk[Volk]
+* link:https://github.com/libsdl-org/SDL[SDL3]
+
+You do not need to install these libraries manually.
+
+CMake FetchContent downloads the required dependencies during the configuration step.
+
+== Build
+
+The project can be built on Windows, macOS, and Linux
 
 ----
 git clone https://github.com/Kanba11/VK-Minimal-Triangle.git
@@ -39,3 +57,14 @@ On macOS and Linux, you can run it using the following command:
 ----
 ./build/Minimal_Triangle
 ----
+
+On Windows, you can execute it using the following command:
+
+[source,shell]
+----
+.\build\Debug\Minimal_Triangle.exe
+----
+
+If a triangle like the one below appears, you have succeeded!
+
+image::docs/triangle.png[]
